@@ -311,6 +311,112 @@ CREATE INDEX IF NOT EXISTS ix_rescue_reservations_worker
     ON rescue_reservations (worker_id, start_min, end_min);
 CREATE INDEX IF NOT EXISTS ix_rescue_reservations_plan
     ON rescue_reservations (plan_id);
+
+-- ---------------------------------------------------------------------------
+-- Service vouchers ("服务券")
+--
+-- A batch is issued to one customer with a fixed quantity, a set of service
+-- categories and a UTC date window ``[start_date, end_date)`` (left-closed,
+-- right-open).  Orders never pin themselves to a batch: a lock records only
+-- the category + quantity the order needs, and redemption picks concrete
+-- batches only when it actually consumes them.  Redemption lines are
+-- append-only so the recorded provenance of a historical deduction is never
+-- rewritten by later locks, refunds or batch changes.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS voucher_batches (
+    id                          INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer                    TEXT NOT NULL,
+    quantity                    INTEGER NOT NULL CHECK (quantity > 0),
+    categories_json             TEXT NOT NULL,
+    start_date                  TEXT NOT NULL,
+    end_date                    TEXT NOT NULL,
+    start_min                   INTEGER NOT NULL,
+    end_min                     INTEGER NOT NULL,
+    status                      TEXT NOT NULL DEFAULT 'active'
+                                    CHECK (status IN ('active', 'disabled')),
+    disabled_at                 TEXT,
+    -- Remaining (not yet redeemed) quota reclaimed by deactivation; kept for
+    -- audit even though a disabled batch can never be spent again.
+    disabled_remaining_quantity INTEGER,
+    created_at                  TEXT NOT NULL,
+    CHECK (end_min > start_min)
+);
+
+CREATE INDEX IF NOT EXISTS ix_voucher_batches_customer
+    ON voucher_batches (customer, status);
+
+-- One row per lock attempt that got recorded.  Only one row per order may be
+-- in 'locked' state at a time (partial unique index); cancelled/redeemed rows
+-- remain as history and let an order be locked again after a cancellation.
+CREATE TABLE IF NOT EXISTS voucher_order_locks (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id    INTEGER NOT NULL REFERENCES orders(id),
+    customer    TEXT NOT NULL,
+    category    TEXT NOT NULL,
+    quantity    INTEGER NOT NULL CHECK (quantity > 0),
+    status      TEXT NOT NULL CHECK (status IN
+                    ('locked', 'cancelled', 'redeemed', 'refunded')),
+    created_at  TEXT NOT NULL,
+    cancelled_at TEXT,
+    redeemed_at TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_voucher_order_locks_active
+    ON voucher_order_locks (order_id) WHERE status = 'locked';
+CREATE INDEX IF NOT EXISTS ix_voucher_order_locks_customer
+    ON voucher_order_locks (customer, status);
+CREATE INDEX IF NOT EXISTS ix_voucher_order_locks_order
+    ON voucher_order_locks (order_id, status);
+
+-- A redemption happens once, on the order's first successful check-in.  The
+-- exact batch sources are frozen in the lines below and never rearranged.
+CREATE TABLE IF NOT EXISTS voucher_redemptions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id    INTEGER NOT NULL UNIQUE REFERENCES orders(id),
+    lock_id     INTEGER NOT NULL REFERENCES voucher_order_locks(id),
+    customer    TEXT NOT NULL,
+    category    TEXT NOT NULL,
+    quantity    INTEGER NOT NULL CHECK (quantity > 0),
+    status      TEXT NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active', 'refunded')),
+    created_at  TEXT NOT NULL,
+    refunded_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS voucher_redemption_lines (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    redemption_id   INTEGER NOT NULL REFERENCES voucher_redemptions(id),
+    batch_id        INTEGER NOT NULL REFERENCES voucher_batches(id),
+    quantity        INTEGER NOT NULL CHECK (quantity > 0),
+    UNIQUE (redemption_id, batch_id)
+);
+
+CREATE INDEX IF NOT EXISTS ix_voucher_redemption_lines_batch
+    ON voucher_redemption_lines (batch_id);
+
+-- At most one whole refund per redemption.  Refund lines point at the exact
+-- deducted batches; ``restored`` is 0 when the batch had already been
+-- deactivated (reclaimed quota must not become spendable again).
+CREATE TABLE IF NOT EXISTS voucher_refunds (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    redemption_id   INTEGER NOT NULL UNIQUE REFERENCES voucher_redemptions(id),
+    order_id        INTEGER NOT NULL REFERENCES orders(id),
+    customer        TEXT NOT NULL,
+    category        TEXT NOT NULL,
+    quantity        INTEGER NOT NULL CHECK (quantity > 0),
+    created_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS voucher_refund_lines (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    refund_id           INTEGER NOT NULL REFERENCES voucher_refunds(id),
+    redemption_line_id  INTEGER NOT NULL REFERENCES voucher_redemption_lines(id),
+    batch_id            INTEGER NOT NULL REFERENCES voucher_batches(id),
+    quantity            INTEGER NOT NULL CHECK (quantity > 0),
+    restored            INTEGER NOT NULL,
+    UNIQUE (refund_id, redemption_line_id)
+);
 """
 
 

@@ -16,9 +16,9 @@ from typing import Literal, Optional
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 
-from . import calc, rescue
+from . import calc, rescue, voucher
 from .db import bump_evidence_version, connect, immediate, init_db, read_snapshot
 from .errors import (
     ConflictError,
@@ -243,6 +243,174 @@ class RescueDecisionIn(BaseModel):
     worker_id: int
     decision: Literal["confirmed", "rejected"]
     reason: Optional[str] = Field(default=None, max_length=500)
+
+
+# ---------------------------------------------------------------------------
+# service voucher schemas
+
+
+class VoucherBatchIn(BaseModel):
+    model_config = {"populate_by_name": True}
+
+    customer: str = Field(min_length=1, max_length=200)
+    quantity: int = Field(
+        gt=0, validation_alias=AliasChoices("quantity", "count", "units", "vouchers")
+    )
+    categories: list[str] = Field(
+        min_length=1,
+        validation_alias=AliasChoices(
+            "categories", "service_categories", "services", "category"
+        ),
+    )
+    start_date: date = Field(
+        validation_alias=AliasChoices(
+            "start_date", "valid_from", "date_from", "start", "from_date"
+        )
+    )
+    end_date: date = Field(
+        validation_alias=AliasChoices(
+            "end_date", "valid_to", "date_to", "end", "to_date"
+        )
+    )
+
+    @field_validator("customer")
+    @classmethod
+    def _strip_customer(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("客户不能为空")
+        return value
+
+    @field_validator("start_date", "end_date", mode="before")
+    @classmethod
+    def _coerce_date(cls, value):
+        # Accept a plain date or an ISO timestamp; both are interpreted as the
+        # UTC calendar date, matching the "UTC date, half-open" rule.
+        if isinstance(value, datetime):
+            return value.astimezone(timezone.utc).date() if value.tzinfo else value.date()
+        if isinstance(value, date):
+            return value
+        text = str(value).strip()
+        if len(text) == 10:
+            try:
+                return date.fromisoformat(text)
+            except ValueError:
+                pass
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(f"无效的日期: {value!r}") from exc
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).date()
+
+    @field_validator("categories", mode="before")
+    @classmethod
+    def _single_category(cls, value):
+        if isinstance(value, str):
+            return [value]
+        return value
+
+    @field_validator("categories")
+    @classmethod
+    def _categories(cls, value: list[str]) -> list[str]:
+        cleaned = []
+        seen = set()
+        for entry in value:
+            if not isinstance(entry, str):
+                raise ValueError("服务类别必须是字符串")
+            entry = entry.strip()
+            if not entry:
+                raise ValueError("服务类别不能为空")
+            if entry not in seen:
+                seen.add(entry)
+                cleaned.append(entry)
+        if not cleaned:
+            raise ValueError("至少指定一个服务类别")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _ordered(self):
+        if self.end_date <= self.start_date:
+            raise ValueError(
+                "券可用日期区间必须为半开区间 [start_date, end_date)，结束日期需晚于开始日期"
+            )
+        return self
+
+
+class VoucherLockIn(BaseModel):
+    model_config = {"populate_by_name": True}
+
+    category: str = Field(
+        min_length=1,
+        max_length=120,
+        validation_alias=AliasChoices(
+            "category", "service_category", "service", "categories"
+        ),
+    )
+    quantity: int = Field(
+        gt=0, validation_alias=AliasChoices("quantity", "count", "units", "vouchers")
+    )
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def _one_category(cls, value):
+        if isinstance(value, (list, tuple)):
+            if len(value) != 1:
+                raise ValueError("每张订单只能登记一个服务类别")
+            value = value[0]
+        return value
+
+    @field_validator("category")
+    @classmethod
+    def _strip_category(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("服务类别不能为空")
+        return value
+
+
+class VoucherRefundIn(BaseModel):
+    # A refund is always the whole redemption.  ``quantity``/``batch_ids`` are
+    # accepted only so a partial request can be rejected explicitly rather
+    # than silently treated as a whole refund.
+    reason: Optional[str] = Field(default=None, max_length=500)
+    quantity: Optional[int] = Field(default=None, gt=0)
+    batch_ids: Optional[list[int]] = None
+
+
+def _assert_whole_refund(conn, payload: VoucherRefundIn | None, redemption) -> None:
+    if payload is None:
+        return
+    if payload.quantity is not None and payload.quantity != redemption["quantity"]:
+        raise ConflictError(
+            "服务券只能整笔退回，不支持部分退回",
+            details={
+                "code": "voucher_refund_must_be_full",
+                "redemption_id": redemption["id"],
+                "redeemed_quantity": redemption["quantity"],
+                "requested_quantity": payload.quantity,
+            },
+        )
+    if payload.batch_ids:
+        actual = {
+            int(row["batch_id"])
+            for row in conn.execute(
+                "SELECT batch_id FROM voucher_redemption_lines WHERE redemption_id = ?",
+                (redemption["id"],),
+            ).fetchall()
+        }
+        if set(payload.batch_ids) != actual:
+            raise ConflictError(
+                "服务券只能整笔退回，且只能退回实际扣减的批次",
+                details={
+                    "code": "voucher_refund_must_be_full",
+                    "redemption_id": redemption["id"],
+                    "deducted_batch_ids": sorted(actual),
+                    "requested_batch_ids": sorted(set(payload.batch_ids)),
+                },
+            )
+
 
 
 # ---------------------------------------------------------------------------
@@ -997,6 +1165,11 @@ def check_in(assignment_id: int, payload: CheckInIn):
                 None,
                 reason=payload.reason,
             )
+            # First successful check-in of a voucher order consumes the whole
+            # order's quota.  Redemption and check-in share one IMMEDIATE
+            # transaction, so a failure leaves no partial attendance either;
+            # retries return the already-recorded redemption unchanged.
+            voucher_redemption = voucher.redeem_locked_order(conn, order_id)
             version = bump_evidence_version(conn)
         return {
             "assignment_id": assignment_id,
@@ -1005,6 +1178,11 @@ def check_in(assignment_id: int, payload: CheckInIn):
             "check_in": payload.check_in,
             "check_out": None,
             "evidence_version": version,
+            "voucher_redemption": (
+                voucher.redemption_payload(conn, voucher_redemption)
+                if voucher_redemption is not None
+                else None
+            ),
         }
     finally:
         conn.close()
@@ -2595,3 +2773,493 @@ def get_rescue_plan(plan_id: int):
             return _rescue_plan_payload(conn, plan_id)
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# service vouchers ("服务券")
+#
+# The rules live in app/voucher.py; these endpoints are thin wrappers that
+# run every mutating operation inside BEGIN IMMEDIATE so concurrent locks,
+# redemptions, deactivations and refunds can never observe a torn state.
+# ---------------------------------------------------------------------------
+
+
+def _voucher_batch_row(conn, batch_id: int) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT * FROM voucher_batches WHERE id = ?", (batch_id,)
+    ).fetchone()
+    if row is None:
+        raise NotFound(f"券批 {batch_id} 不存在", details={"batch_id": batch_id})
+    return row
+
+
+@app.post("/voucher-batches", status_code=201)
+def create_voucher_batch(payload: VoucherBatchIn):
+    conn = get_conn()
+    try:
+        start_min = _date_start_min(payload.start_date)
+        end_min = _date_start_min(payload.end_date)
+        with immediate(conn):
+            cursor = conn.execute(
+                """
+                INSERT INTO voucher_batches
+                    (customer, quantity, categories_json, start_date, end_date,
+                     start_min, end_min, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)
+                """,
+                (
+                    payload.customer,
+                    payload.quantity,
+                    json.dumps(payload.categories, ensure_ascii=False),
+                    payload.start_date.isoformat(),
+                    payload.end_date.isoformat(),
+                    start_min,
+                    end_min,
+                    _now(),
+                ),
+            )
+            batch_id = int(cursor.lastrowid)
+        return voucher.batch_payload(conn, _voucher_batch_row(conn, batch_id))
+    finally:
+        conn.close()
+
+
+@app.get("/voucher-batches")
+def list_voucher_batches(customer: Optional[str] = None, status: Optional[str] = None):
+    conn = get_conn()
+    try:
+        sql = "SELECT * FROM voucher_batches WHERE 1 = 1"
+        params: list = []
+        if customer is not None:
+            sql += " AND customer = ?"
+            params.append(customer.strip())
+        if status is not None:
+            if status not in ("active", "disabled"):
+                raise ValidationError("未知的券批状态", details={"status": status})
+            sql += " AND status = ?"
+            params.append(status)
+        sql += " ORDER BY id"
+        rows = conn.execute(sql, params).fetchall()
+        return {
+            "batches": [voucher.batch_payload(conn, row) for row in rows],
+            "voucher_batches": [voucher.batch_payload(conn, row) for row in rows],
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/voucher-batches/{batch_id}")
+def get_voucher_batch(batch_id: int):
+    conn = get_conn()
+    try:
+        with read_snapshot(conn):
+            return voucher.batch_payload(conn, _voucher_batch_row(conn, batch_id))
+    finally:
+        conn.close()
+
+
+@app.post("/voucher-batches/{batch_id}/disable")
+def disable_voucher_batch(batch_id: int):
+    conn = get_conn()
+    try:
+        with immediate(conn):
+            batch = voucher.disable_batch(conn, batch_id)
+            result = voucher.batch_payload(conn, batch)
+        return result
+    finally:
+        conn.close()
+
+
+@app.post("/orders/{order_id}/voucher-lock", status_code=201)
+def lock_order_voucher(order_id: int, payload: VoucherLockIn):
+    conn = get_conn()
+    try:
+        with immediate(conn):
+            lock_row, idempotent = voucher.lock_order(
+                conn, order_id, payload.category, payload.quantity
+            )
+            effective_lock = lock_row
+            already_redeemed = conn.execute(
+                "SELECT * FROM voucher_redemptions WHERE order_id = ?", (order_id,)
+            ).fetchone()
+            body = {
+                "order_id": order_id,
+                "idempotent": idempotent,
+                "lock": voucher.lock_payload(effective_lock),
+                "voucher": voucher.order_voucher_payload(conn, order_id),
+                "redemption": (
+                    voucher.redemption_payload(conn, already_redeemed)
+                    if already_redeemed is not None
+                    else None
+                ),
+            }
+        if idempotent:
+            return JSONResponse(status_code=200, content=body)
+        return body
+    finally:
+        conn.close()
+
+
+def _cancel_order_voucher_lock(conn, order_id: int) -> dict:
+    lock = voucher.cancel_lock(conn, order_id)
+    return {
+        "order_id": order_id,
+        "cancelled": True,
+        "lock": voucher.lock_payload(lock),
+        "voucher": voucher.order_voucher_payload(conn, order_id),
+    }
+
+
+@app.delete("/orders/{order_id}/voucher-lock")
+def cancel_order_voucher_lock(order_id: int):
+    conn = get_conn()
+    try:
+        with immediate(conn):
+            return _cancel_order_voucher_lock(conn, order_id)
+    finally:
+        conn.close()
+
+
+@app.post("/orders/{order_id}/voucher-lock/cancel")
+def cancel_order_voucher_lock_post(order_id: int):
+    conn = get_conn()
+    try:
+        with immediate(conn):
+            return _cancel_order_voucher_lock(conn, order_id)
+    finally:
+        conn.close()
+
+
+@app.get("/orders/{order_id}/voucher")
+def get_order_voucher(order_id: int):
+    conn = get_conn()
+    try:
+        with read_snapshot(conn):
+            return voucher.order_voucher_payload(conn, order_id)
+    finally:
+        conn.close()
+
+
+@app.get("/orders/{order_id}/voucher-lock")
+def get_order_voucher_lock(order_id: int):
+    conn = get_conn()
+    try:
+        with read_snapshot(conn):
+            voucher.get_order(conn, order_id)
+            lock = voucher.active_lock_for_order(conn, order_id)
+            return {
+                "order_id": order_id,
+                "lock": voucher.lock_payload(lock) if lock is not None else None,
+                "voucher": voucher.order_voucher_payload(conn, order_id),
+            }
+    finally:
+        conn.close()
+
+
+@app.get("/orders/{order_id}/voucher-redemption")
+def get_order_voucher_redemption(order_id: int):
+    conn = get_conn()
+    try:
+        with read_snapshot(conn):
+            voucher.get_order(conn, order_id)
+            row = conn.execute(
+                "SELECT * FROM voucher_redemptions WHERE order_id = ?", (order_id,)
+            ).fetchone()
+            if row is None:
+                raise NotFound(
+                    f"订单 {order_id} 没有服务券核销记录",
+                    details={"order_id": order_id},
+                )
+            return voucher.redemption_payload(conn, row)
+    finally:
+        conn.close()
+
+
+@app.get("/voucher-redemptions")
+def list_voucher_redemptions(
+    customer: Optional[str] = None,
+    order_id: Optional[int] = None,
+    status: Optional[str] = None,
+):
+    conn = get_conn()
+    try:
+        sql = "SELECT * FROM voucher_redemptions WHERE 1 = 1"
+        params: list = []
+        if customer is not None:
+            sql += " AND customer = ?"
+            params.append(customer.strip())
+        if order_id is not None:
+            sql += " AND order_id = ?"
+            params.append(order_id)
+        if status is not None:
+            if status not in ("active", "refunded"):
+                raise ValidationError(
+                    "未知的核销状态", details={"status": status}
+                )
+            sql += " AND status = ?"
+            params.append(status)
+        sql += " ORDER BY id"
+        rows = conn.execute(sql, params).fetchall()
+        return {"redemptions": [voucher.redemption_payload(conn, row) for row in rows]}
+    finally:
+        conn.close()
+
+
+@app.get("/voucher-redemptions/{redemption_id}")
+def get_voucher_redemption(redemption_id: int):
+    conn = get_conn()
+    try:
+        with read_snapshot(conn):
+            row = conn.execute(
+                "SELECT * FROM voucher_redemptions WHERE id = ?", (redemption_id,)
+            ).fetchone()
+            if row is None:
+                raise NotFound(
+                    f"核销记录 {redemption_id} 不存在",
+                    details={"redemption_id": redemption_id},
+                )
+            return voucher.redemption_payload(conn, row)
+    finally:
+        conn.close()
+
+
+def _refund_response(conn, refund_row, redemption_row) -> dict:
+    return {
+        "refund": voucher.refund_payload(conn, refund_row),
+        "redemption": voucher.redemption_payload(conn, redemption_row),
+        "voucher": voucher.order_voucher_payload(conn, redemption_row["order_id"]),
+    }
+
+
+@app.post("/voucher-redemptions/{redemption_id}/refund", status_code=201)
+def refund_voucher_redemption(redemption_id: int, payload: VoucherRefundIn | None = None):
+    conn = get_conn()
+    try:
+        with immediate(conn):
+            redemption_row = conn.execute(
+                "SELECT * FROM voucher_redemptions WHERE id = ?", (redemption_id,)
+            ).fetchone()
+            if redemption_row is None:
+                raise NotFound(
+                    f"核销记录 {redemption_id} 不存在",
+                    details={"redemption_id": redemption_id},
+                )
+            _assert_whole_refund(conn, payload, redemption_row)
+            refund_row = voucher.refund_redemption(conn, redemption_id)
+            redemption_row = conn.execute(
+                "SELECT * FROM voucher_redemptions WHERE id = ?", (redemption_id,)
+            ).fetchone()
+            return _refund_response(conn, refund_row, redemption_row)
+    finally:
+        conn.close()
+
+
+@app.post("/orders/{order_id}/voucher-refund", status_code=201)
+def refund_order_voucher(order_id: int, payload: VoucherRefundIn | None = None):
+    conn = get_conn()
+    try:
+        with immediate(conn):
+            voucher.get_order(conn, order_id)
+            row = conn.execute(
+                "SELECT * FROM voucher_redemptions WHERE order_id = ?", (order_id,)
+            ).fetchone()
+            if row is None:
+                raise NotFound(
+                    f"订单 {order_id} 没有可退回的服务券核销记录",
+                    details={"order_id": order_id},
+                )
+            _assert_whole_refund(conn, payload, row)
+            refund_row = voucher.refund_redemption(conn, int(row["id"]))
+            redemption_row = conn.execute(
+                "SELECT * FROM voucher_redemptions WHERE id = ?", (row["id"],)
+            ).fetchone()
+            return _refund_response(conn, refund_row, redemption_row)
+    finally:
+        conn.close()
+
+
+@app.get("/orders/{order_id}/voucher-refund")
+def get_order_voucher_refund(order_id: int):
+    conn = get_conn()
+    try:
+        with read_snapshot(conn):
+            voucher.get_order(conn, order_id)
+            redemption = conn.execute(
+                "SELECT * FROM voucher_redemptions WHERE order_id = ?", (order_id,)
+            ).fetchone()
+            refund = (
+                conn.execute(
+                    "SELECT * FROM voucher_refunds WHERE redemption_id = ?",
+                    (redemption["id"],),
+                ).fetchone()
+                if redemption is not None
+                else None
+            )
+            if refund is None:
+                raise NotFound(
+                    f"订单 {order_id} 没有服务券退回记录",
+                    details={"order_id": order_id},
+                )
+            return voucher.refund_payload(conn, refund)
+    finally:
+        conn.close()
+
+
+@app.get("/voucher-refunds/{refund_id}")
+def get_voucher_refund(refund_id: int):
+    conn = get_conn()
+    try:
+        with read_snapshot(conn):
+            row = conn.execute(
+                "SELECT * FROM voucher_refunds WHERE id = ?", (refund_id,)
+            ).fetchone()
+            if row is None:
+                raise NotFound(
+                    f"退回记录 {refund_id} 不存在",
+                    details={"refund_id": refund_id},
+                )
+            return voucher.refund_payload(conn, row)
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Route aliases
+#
+# The canonical routes are documented above; these spellings exist so that
+# clients can talk about "locks" (plural), "deactivation" or an order-scoped
+# refund without guessing.  They are hidden from the OpenAPI schema.
+
+
+def _cancel_lock_by_id(conn, lock_id: int) -> dict:
+    lock = conn.execute(
+        "SELECT * FROM voucher_order_locks WHERE id = ?", (lock_id,)
+    ).fetchone()
+    if lock is None:
+        raise NotFound(f"服务券锁定 {lock_id} 不存在", details={"lock_id": lock_id})
+    return _cancel_order_voucher_lock(conn, lock["order_id"])
+
+
+@app.post("/orders/{order_id}/voucher-locks", status_code=201, include_in_schema=False)
+def lock_order_voucher_alias(order_id: int, payload: VoucherLockIn):
+    return lock_order_voucher(order_id, payload)
+
+
+@app.delete("/orders/{order_id}/voucher-locks", include_in_schema=False)
+def cancel_order_voucher_lock_alias(order_id: int):
+    return cancel_order_voucher_lock(order_id)
+
+
+@app.post("/orders/{order_id}/voucher-locks/cancel", include_in_schema=False)
+def cancel_order_voucher_lock_post_alias(order_id: int):
+    return cancel_order_voucher_lock(order_id)
+
+
+@app.post("/voucher-locks/{lock_id}/cancel", include_in_schema=False)
+def cancel_voucher_lock_by_id(lock_id: int):
+    conn = get_conn()
+    try:
+        with immediate(conn):
+            return _cancel_lock_by_id(conn, lock_id)
+    finally:
+        conn.close()
+
+
+@app.post("/voucher-batches/{batch_id}/deactivate", include_in_schema=False)
+def deactivate_voucher_batch_alias(batch_id: int):
+    return disable_voucher_batch(batch_id)
+
+
+@app.post("/orders/{order_id}/voucher/refund", status_code=201, include_in_schema=False)
+def refund_order_voucher_alias(order_id: int, payload: VoucherRefundIn | None = None):
+    return refund_order_voucher(order_id, payload)
+
+
+@app.get("/orders/{order_id}/voucher/refund", include_in_schema=False)
+def get_order_voucher_refund_alias(order_id: int):
+    return get_order_voucher_refund(order_id)
+
+
+# ``/vouchers/...`` mirrors of the canonical routes (hidden aliases).
+
+
+@app.post("/vouchers/batches", status_code=201, include_in_schema=False)
+def vouchers_create_batch_alias(payload: VoucherBatchIn):
+    return create_voucher_batch(payload)
+
+
+@app.get("/vouchers/batches", include_in_schema=False)
+def vouchers_list_batches_alias(
+    customer: Optional[str] = None, status: Optional[str] = None
+):
+    return list_voucher_batches(customer, status)
+
+
+@app.get("/vouchers/batches/{batch_id}", include_in_schema=False)
+def vouchers_get_batch_alias(batch_id: int):
+    return get_voucher_batch(batch_id)
+
+
+@app.post("/vouchers/batches/{batch_id}/disable", include_in_schema=False)
+def vouchers_disable_batch_alias(batch_id: int):
+    return disable_voucher_batch(batch_id)
+
+
+@app.post("/vouchers/batches/{batch_id}/deactivate", include_in_schema=False)
+def vouchers_deactivate_batch_alias(batch_id: int):
+    return disable_voucher_batch(batch_id)
+
+
+@app.post("/vouchers/orders/{order_id}/lock", status_code=201, include_in_schema=False)
+def vouchers_lock_order_alias(order_id: int, payload: VoucherLockIn):
+    return lock_order_voucher(order_id, payload)
+
+
+@app.delete("/vouchers/orders/{order_id}/lock", include_in_schema=False)
+def vouchers_cancel_order_lock_alias(order_id: int):
+    return cancel_order_voucher_lock(order_id)
+
+
+@app.get("/vouchers/orders/{order_id}", include_in_schema=False)
+def vouchers_order_alias(order_id: int):
+    return get_order_voucher(order_id)
+
+
+@app.get("/vouchers/redemptions", include_in_schema=False)
+def vouchers_list_redemptions_alias(
+    customer: Optional[str] = None,
+    order_id: Optional[int] = None,
+    status: Optional[str] = None,
+):
+    return list_voucher_redemptions(customer, order_id, status)
+
+
+@app.get("/vouchers/redemptions/{redemption_id}", include_in_schema=False)
+def vouchers_get_redemption_alias(redemption_id: int):
+    return get_voucher_redemption(redemption_id)
+
+
+@app.post(
+    "/vouchers/redemptions/{redemption_id}/refund",
+    status_code=201,
+    include_in_schema=False,
+)
+def vouchers_refund_alias(
+    redemption_id: int, payload: VoucherRefundIn | None = None
+):
+    return refund_voucher_redemption(redemption_id, payload)
+
+
+@app.get("/vouchers/refunds/{refund_id}", include_in_schema=False)
+def vouchers_get_refund_alias(refund_id: int):
+    return get_voucher_refund(refund_id)
+
+
+@app.patch("/orders/{order_id}/voucher-lock", include_in_schema=False)
+def cancel_order_voucher_lock_patch_alias(order_id: int):
+    return cancel_order_voucher_lock(order_id)
+
+
+@app.patch("/orders/{order_id}/voucher-locks", include_in_schema=False)
+def cancel_order_voucher_locks_patch_alias(order_id: int):
+    return cancel_order_voucher_lock(order_id)

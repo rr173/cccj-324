@@ -95,6 +95,18 @@ python3 -m pytest tests -q
 | GET | `/settlements/{id}/verify` | 重算证据摘要 |
 | POST | `/settlements/{id}/adjust` | 登记差额（只结剩余差额） |
 | GET | `/settlements/{id}/adjustments` | 差额历史 |
+| POST/GET | `/voucher-batches` | 发放券批 / 查询券批（含剩余额度） |
+| GET | `/voucher-batches/{id}` | 单个券批 |
+| POST | `/voucher-batches/{id}/disable` | 停用整批剩余额度（不破坏已锁定订单） |
+| POST | `/orders/{id}/voucher-lock` | 登记该单的服务类别与需用份数（按客户+全部锁定单整体校验） |
+| DELETE | `/orders/{id}/voucher-lock` | 首次报到前取消锁定（也支持 `POST .../voucher-lock/cancel`） |
+| GET | `/orders/{id}/voucher` | 订单用券状态：锁定 / 已核销 / 已退回 / 不用券 |
+| GET | `/orders/{id}/voucher-redemption` | 该单核销明细（实际各批扣了多少份） |
+| GET | `/voucher-redemptions` | 按客户/订单/状态查询核销记录 |
+| GET | `/voucher-redemptions/{id}` | 单条核销明细 |
+| POST | `/voucher-redemptions/{id}/refund` | 整笔退回一次（只能退回实际扣减的批次） |
+| POST | `/orders/{id}/voucher-refund` | 按订单整笔退回 |
+| GET | `/orders/{id}/voucher-refund`、`/voucher-refunds/{id}` | 退款结果查询 |
 
 错误统一为：
 
@@ -102,7 +114,19 @@ python3 -m pytest tests -q
 {"error": {"code": "...", "message": "...", "details": {...}}}
 ```
 
-常见 `details.code`：`worker_time_overlap`、`same_worker_both_roles`、`role_schedule_overlap`、`period_overlap`、`period_already_settled`、`no_outstanding_difference`、`no_payable_minutes`、`incomplete_coverage`、`rescue_order_ineligible`、`rescue_reservation_held`、`rescue_reservation_overlap`、`rescue_plan_not_active`、`rescue_plan_not_fully_confirmed`、`rescue_plan_not_executable`、`rescue_decision_locked`、`worker_not_in_plan`。
+常见 `details.code`：`worker_time_overlap`、`same_worker_both_roles`、`role_schedule_overlap`、`period_overlap`、`period_already_settled`、`no_outstanding_difference`、`no_payable_minutes`、`incomplete_coverage`、`rescue_order_ineligible`、`rescue_reservation_held`、`rescue_reservation_overlap`、`rescue_plan_not_active`、`rescue_plan_not_fully_confirmed`、`rescue_plan_not_executable`、`rescue_decision_locked`、`worker_not_in_plan`、`voucher_insufficient`、`voucher_already_locked`、`voucher_lock_not_found`、`voucher_order_already_reported`、`voucher_already_redeemed`、`voucher_redemption_infeasible`、`voucher_batch_disable_breaks_locks`、`voucher_batch_already_disabled`、`voucher_already_refunded`。
+
+## 服务券（voucher）
+
+客服按客户发放成批服务券：每批指定整数份数、可用于哪些服务类别、可用预约日期区间。日期区间按 **UTC 日期半开** `[start_date, end_date)`，**以订单预约开始日期**判断（不看扣券请求的日期）。原有不用券的订单照常派工、报到和计酬。
+
+* **登记占用（锁定）**：订单首次报到前，可登记一个服务类别与需用份数。系统按"该客户全部未核销券 + 全部已锁定订单"做整体可行性校验（二分图最大流）：只要新订单和所有已锁定订单的类别、日期、份数能被未核销券**同时**满足，锁定就成功。一单可跨多批凑份数；**不会**因为较早订单先占住某批就拒绝本来可以满足的新订单。校验失败不写入任何数据，已锁定名额不变（接口幂等：同一类别份数重试返回原锁定）。
+* **取消**：首次报到前可取消锁定，该单恢复为不用券。首次报到成功后锁定即已核销，不能取消。
+* **停用券批**：只能停用整批剩余额度；仅当停用后未核销券仍能兑现**全部已锁定订单**时成功。已核销记录不变，停用批已扣的份数退回时不会再变成可用。
+* **核销**：用券订单**首次成功报到**时一次性核销整单份数，并在同一事务内记录实际各扣哪一批多少份。选源时为所有仍锁定订单保留可行分配，因此不会让其他已锁定订单失去兑现资格；另一个岗位报到、重复报到或重试都不会重复扣券。用券核销失败则报到一并回滚。
+* **退回**：每单的已核销份数可**整笔退回一次**，只能退回实际扣减的批次，之后仍按原类别和日期规则使用；已停用批次收回的份额不恢复可用。退回不改写报到、派工证据与计酬（不产生派工/报到新版本、不改动结算行）。
+* 核销来源行只追加：历史的实际扣券批次不随其他订单的锁定、核销、停用或退回而重排。
+* 所有锁定、取消、停用、报到核销、退回都在 `BEGIN IMMEDIATE` 事务内执行，并发下不会超发、重复扣券或重复退回。
 
 ## 缺勤救单（rescue plan）
 
@@ -122,5 +146,6 @@ python3 -m pytest tests -q
 * 全局证据计数：`evidence_state.version`，每次更正 +1，与更正同事务。
 * 结算/差额：`settlements`、`settlement_lines`、`settlement_sources`；`adjustments`、`adjustment_lines`、`adjustment_sources`。金额与证据快照写入后只读。
 * 救单：`rescue_plans`（方案与状态、请求/解的快照）、`rescue_plan_absences`、`rescue_plan_orders`、`rescue_plan_swaps`（含基线版本号）、`rescue_confirmations`（每位接手工人一条决定）、`rescue_reservations`（未发布方案持有的工人分钟，发布或终结即删除）。
+* 服务券：`voucher_batches`（客户、份数、类别、UTC 日期半开区间、状态、停用时收回的剩余额度）；`voucher_order_locks`（订单锁定的类别与份数，仅一条 `locked`，其余为 `cancelled`/`redeemed`/`refunded` 历史）；`voucher_redemptions` + `voucher_redemption_lines`（每单一次核销，明细冻结实际扣减批次与份数，只追加）；`voucher_refunds` + `voucher_refund_lines`（每单最多一次整笔退回，指向原扣减批次，`restored` 标记该批是否恢复可用）。
 
 时间统一存为**整数分钟**（UTC epoch 分钟），区间一律半开 `[start, end)`，因此不会出现浮点误差或边界重复计费。
