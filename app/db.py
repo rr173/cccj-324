@@ -204,6 +204,113 @@ CREATE TABLE IF NOT EXISTS adjustment_sources (
 
 CREATE INDEX IF NOT EXISTS ix_adjustment_sources_adjustment
     ON adjustment_sources (adjustment_id);
+
+-- ---------------------------------------------------------------------------
+-- Absence rescue ("缺勤救单")
+--
+-- A rescue plan rewrites, atomically at publish time, whole-order worker
+-- assignments for one batch (<= 12 orders).  Until publish the original
+-- assignments stay current and usable; the only footprint of an unpublished
+-- plan is a set of per-worker *reservations* created as each takeover worker
+-- confirms.  Reservations block ordinary dispatch and other rescue plans from
+-- occupying the same worker-minutes.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS rescue_plans (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    status              TEXT NOT NULL CHECK (status IN
+                            ('open', 'confirmed', 'published',
+                             'withdrawn', 'rejected', 'invalid')),
+    -- Canonical JSON of the request plus the computed solution, kept for audit.
+    plan_snapshot       TEXT NOT NULL,
+    invalidated_reason  TEXT,
+    created_at          TEXT NOT NULL,
+    confirmed_at        TEXT,
+    published_at        TEXT,
+    finalized_at        TEXT
+);
+
+CREATE TABLE IF NOT EXISTS rescue_plan_absences (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id     INTEGER NOT NULL REFERENCES rescue_plans(id),
+    worker_id   INTEGER NOT NULL,
+    start_min   INTEGER NOT NULL,
+    end_min     INTEGER NOT NULL,
+    CHECK (end_min > start_min)
+);
+
+CREATE INDEX IF NOT EXISTS ix_rescue_plan_absences_plan
+    ON rescue_plan_absences (plan_id);
+
+CREATE TABLE IF NOT EXISTS rescue_plan_orders (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id                 INTEGER NOT NULL REFERENCES rescue_plans(id),
+    order_id                INTEGER NOT NULL,
+    affected                INTEGER NOT NULL,
+    rescued                 INTEGER NOT NULL,
+    primary_assignment_id   INTEGER NOT NULL,
+    review_assignment_id    INTEGER NOT NULL,
+    UNIQUE (plan_id, order_id)
+);
+
+CREATE INDEX IF NOT EXISTS ix_rescue_plan_orders_plan
+    ON rescue_plan_orders (plan_id);
+
+-- One row per order+role in the plan.  ``swapped = 0`` means the original
+-- worker keeps the post; ``swapped = 1`` means ``new_worker_id`` takes over the
+-- full appointment window at publish.  The baseline version is recorded so a
+-- later correction can be detected when publishing.
+CREATE TABLE IF NOT EXISTS rescue_plan_swaps (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id             INTEGER NOT NULL REFERENCES rescue_plans(id),
+    order_id            INTEGER NOT NULL,
+    role                TEXT NOT NULL CHECK (role IN ('primary', 'review')),
+    assignment_id       INTEGER NOT NULL,
+    baseline_version_id INTEGER NOT NULL,
+    original_worker_id  INTEGER NOT NULL,
+    new_worker_id       INTEGER NOT NULL,
+    start_min           INTEGER NOT NULL,
+    end_min             INTEGER NOT NULL,
+    swapped             INTEGER NOT NULL,
+    UNIQUE (plan_id, order_id, role)
+);
+
+CREATE INDEX IF NOT EXISTS ix_rescue_plan_swaps_plan
+    ON rescue_plan_swaps (plan_id);
+CREATE INDEX IF NOT EXISTS ix_rescue_plan_swaps_assignment
+    ON rescue_plan_swaps (assignment_id);
+
+-- One row per worker who takes over at least one new post in the plan.
+-- A single decision covers every arrangement of that worker in this plan.
+CREATE TABLE IF NOT EXISTS rescue_confirmations (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id     INTEGER NOT NULL REFERENCES rescue_plans(id),
+    worker_id   INTEGER NOT NULL,
+    status      TEXT NOT NULL CHECK (status IN ('pending', 'confirmed', 'rejected')),
+    reason      TEXT,
+    created_at  TEXT NOT NULL,
+    decided_at  TEXT,
+    UNIQUE (plan_id, worker_id)
+);
+
+-- Held worker-minutes of an unpublished (open/confirmed) plan.  Rows are
+-- inserted when the takeover worker confirms and deleted on publish or on any
+-- terminal failure, so a dead plan never leaves a reservation behind.
+CREATE TABLE IF NOT EXISTS rescue_reservations (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    plan_id     INTEGER NOT NULL REFERENCES rescue_plans(id),
+    worker_id   INTEGER NOT NULL,
+    order_id    INTEGER NOT NULL,
+    role        TEXT NOT NULL,
+    start_min   INTEGER NOT NULL,
+    end_min     INTEGER NOT NULL,
+    UNIQUE (plan_id, worker_id, order_id, role)
+);
+
+CREATE INDEX IF NOT EXISTS ix_rescue_reservations_worker
+    ON rescue_reservations (worker_id, start_min, end_min);
+CREATE INDEX IF NOT EXISTS ix_rescue_reservations_plan
+    ON rescue_reservations (plan_id);
 """
 
 

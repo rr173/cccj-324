@@ -18,7 +18,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from . import calc
+from . import calc, rescue
 from .db import bump_evidence_version, connect, immediate, init_db, read_snapshot
 from .errors import (
     ConflictError,
@@ -191,6 +191,58 @@ class SettleIn(BaseModel):
 class AdjustIn(BaseModel):
     reason: str = Field(min_length=1, max_length=500)
     acknowledge_pending_explanation: bool = False
+
+
+# ---------------------------------------------------------------------------
+# absence rescue schemas
+#
+
+
+class RescueAbsenceIn(BaseModel):
+    worker_id: int
+    start: str
+    end: str
+
+    @field_validator("start", "end")
+    @classmethod
+    def _valid_ts(cls, value: str) -> str:
+        to_minute(value)
+        return value
+
+    @model_validator(mode="after")
+    def _ordered(self):
+        if to_minute(self.end) <= to_minute(self.start):
+            raise ValueError("请假时段结束时间必须晚于开始时间")
+        return self
+
+
+class RescueCandidatesIn(BaseModel):
+    primary: list[int] = Field(default_factory=list)
+    review: list[int] = Field(default_factory=list)
+
+
+class RescueOrderIn(BaseModel):
+    order_id: int
+    candidates: RescueCandidatesIn = Field(default_factory=RescueCandidatesIn)
+
+
+class RescuePlanIn(BaseModel):
+    absences: list[RescueAbsenceIn] = Field(min_length=1)
+    orders: list[RescueOrderIn] = Field(min_length=1, max_length=12)
+    note: Optional[str] = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def _unique_orders(self):
+        ids = [entry.order_id for entry in self.orders]
+        if len(set(ids)) != len(ids):
+            raise ValueError("同一批救单中每个订单只能出现一次")
+        return self
+
+
+class RescueDecisionIn(BaseModel):
+    worker_id: int
+    decision: Literal["confirmed", "rejected"]
+    reason: Optional[str] = Field(default=None, max_length=500)
 
 
 # ---------------------------------------------------------------------------
@@ -702,6 +754,16 @@ def dispatch_order(order_id: int, payload: DispatchIn):
                         }
                     )
 
+            # New dispatch changes the evidence an active rescue plan was
+            # built on, so any such plan is retired and its holds released.
+            rescue.invalidate_plans_for_order(
+                conn, order_id, "order_received_new_dispatch"
+            )
+            # Remaining reservations (held by plans for *other* orders) still
+            # block ordinary use of those worker-minutes.
+            _rescue_reservation_guard(conn, payload.primary.worker_id, start_p, end_p)
+            _rescue_reservation_guard(conn, payload.review.worker_id, start_r, end_r)
+
             created = {}
             for role, assignment in (
                 ("primary", payload.primary),
@@ -855,6 +917,14 @@ def correct_assignment(assignment_id: int, payload: CorrectionIn):
                     }
                 )
 
+            # A correction changes the evidence the rescue plan pinned; retire
+            # the plan(s) for this order and release their holds first.
+            rescue.invalidate_plans_for_order(
+                conn, order["id"], "assignment_corrected"
+            )
+            # Other plans' reservations still protect their worker-minutes.
+            _rescue_reservation_guard(conn, payload.worker_id, start, end)
+
             new_version_id = _insert_assignment_version(
                 conn,
                 assignment_id,
@@ -913,6 +983,12 @@ def check_in(assignment_id: int, payload: CheckInIn):
                         "attendance_version_id": existing["id"],
                     },
                 )
+            # Attendance evidence means the appointment has started: any active
+            # rescue plan for this order can no longer execute.
+            order_id = conn.execute(
+                "SELECT order_id FROM assignments WHERE id = ?", (assignment_id,)
+            ).fetchone()["order_id"]
+            rescue.invalidate_plans_for_order(conn, order_id, "attendance_reported")
             version_id = _insert_attendance_version(
                 conn,
                 assignment_id,
@@ -957,6 +1033,10 @@ def check_out(assignment_id: int, payload: CheckOutIn):
             outcome = to_minute(payload.check_out)
             if outcome <= existing["check_in_min"]:
                 raise ValidationError("离开时间必须晚于报到时间")
+            order_id = conn.execute(
+                "SELECT order_id FROM assignments WHERE id = ?", (assignment_id,)
+            ).fetchone()["order_id"]
+            rescue.invalidate_plans_for_order(conn, order_id, "attendance_reported")
             version_id = _insert_attendance_version(
                 conn,
                 assignment_id,
@@ -1006,6 +1086,10 @@ def correct_attendance(assignment_id: int, payload: AttendanceCorrectionIn):
             if check_out is not None and check_out <= check_in:
                 raise ValidationError("离开时间必须晚于报到时间")
 
+            order_id = conn.execute(
+                "SELECT order_id FROM assignments WHERE id = ?", (assignment_id,)
+            ).fetchone()["order_id"]
+            rescue.invalidate_plans_for_order(conn, order_id, "attendance_corrected")
             version_id = _insert_attendance_version(
                 conn,
                 assignment_id,
@@ -1820,5 +1904,694 @@ def list_adjustments(settlement_id: int):
             "adjustments": [_adjustment_summary(conn, row) for row in rows],
             "adjustment_total_cents": sum(row["delta_amount_cents"] for row in rows),
         }
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# absence rescue ("缺勤救单")
+#
+
+
+def _rescue_reservation_guard(conn, worker_id: int, start: int, end: int) -> None:
+    """Ordinary dispatch/corrections may not take reserved worker-minutes."""
+    held = rescue.reservation_overlaps(conn, worker_id, start, end)
+    if held:
+        raise ConflictError(
+            f"工人 {worker_id} 在该时段已被未发布的救单方案预留，不能再派工",
+            details={
+                "code": "rescue_reservation_held",
+                "worker_id": worker_id,
+                "conflicts": [
+                    {
+                        "plan_id": row["plan_id"],
+                        "order_id": row["order_id"],
+                        "role": row["role"],
+                        "start": from_minute(max(start, row["start_min"])),
+                        "end": from_minute(min(end, row["end_min"])),
+                    }
+                    for row in held
+                ],
+            },
+        )
+
+
+def _rescue_plan_payload(conn, plan_id: int) -> dict:
+    plan = conn.execute(
+        "SELECT * FROM rescue_plans WHERE id = ?", (plan_id,)
+    ).fetchone()
+    if plan is None:
+        raise NotFound(f"救单方案 {plan_id} 不存在", details={"plan_id": plan_id})
+    snapshot = _loads(plan["plan_snapshot"])
+
+    order_rows = conn.execute(
+        "SELECT * FROM rescue_plan_orders WHERE plan_id = ? ORDER BY id", (plan_id,)
+    ).fetchall()
+    swap_rows = conn.execute(
+        "SELECT * FROM rescue_plan_swaps WHERE plan_id = ? ORDER BY id", (plan_id,)
+    ).fetchall()
+    swaps_by_order: dict[int, list[sqlite3.Row]] = {}
+    for row in swap_rows:
+        swaps_by_order.setdefault(row["order_id"], []).append(row)
+
+    orders_out = []
+    for order_row in order_rows:
+        changes = []
+        for row in swaps_by_order.get(order_row["order_id"], []):
+            changes.append(
+                {
+                    "role": row["role"],
+                    "assignment_id": row["assignment_id"],
+                    "baseline_version_id": row["baseline_version_id"],
+                    "original_worker_id": row["original_worker_id"],
+                    "new_worker_id": row["new_worker_id"],
+                    "start": from_minute(row["start_min"]),
+                    "end": from_minute(row["end_min"]),
+                    "start_min": row["start_min"],
+                    "end_min": row["end_min"],
+                    "swapped": bool(row["swapped"]),
+                }
+            )
+        orders_out.append(
+            {
+                "order_id": order_row["order_id"],
+                "affected": bool(order_row["affected"]),
+                "rescued": bool(order_row["rescued"]),
+                "changes": changes,
+            }
+        )
+
+    confirmations = conn.execute(
+        "SELECT * FROM rescue_confirmations WHERE plan_id = ? ORDER BY worker_id",
+        (plan_id,),
+    ).fetchall()
+    reservations = conn.execute(
+        "SELECT * FROM rescue_reservations WHERE plan_id = ? ORDER BY worker_id, id",
+        (plan_id,),
+    ).fetchall()
+
+    unrescued_ids = [
+        order_row["order_id"]
+        for order_row in order_rows
+        if order_row["affected"] and not order_row["rescued"]
+    ]
+    swapped_count = sum(1 for row in swap_rows if row["swapped"])
+    return {
+        "id": plan_id,
+        "status": plan["status"],
+        "invalidated_reason": plan["invalidated_reason"],
+        "note": snapshot.get("note"),
+        "absences": [
+            {
+                "worker_id": row["worker_id"],
+                "start": from_minute(row["start_min"]),
+                "end": from_minute(row["end_min"]),
+                "start_min": row["start_min"],
+                "end_min": row["end_min"],
+            }
+            for row in conn.execute(
+                "SELECT * FROM rescue_plan_absences WHERE plan_id = ? ORDER BY id",
+                (plan_id,),
+            ).fetchall()
+        ],
+        "orders": orders_out,
+        "rescued_order_ids": [
+            order_row["order_id"]
+            for order_row in order_rows
+            if order_row["rescued"]
+        ],
+        "unrescued_orders": snapshot.get("solution", {}).get("unrescued", []),
+        "unrescued_order_ids": unrescued_ids,
+        "counts": {
+            "orders": len(order_rows),
+            "affected": sum(1 for row in order_rows if row["affected"]),
+            "rescued": sum(1 for row in order_rows if row["rescued"]),
+            "unrescued": len(unrescued_ids),
+            "swapped_posts": swapped_count,
+        },
+        "confirmations": [
+            {
+                "worker_id": row["worker_id"],
+                "status": row["status"],
+                "reason": row["reason"],
+                "decided_at": row["decided_at"],
+            }
+            for row in confirmations
+        ],
+        "pending_confirmation_worker_ids": [
+            row["worker_id"] for row in confirmations if row["status"] == "pending"
+        ],
+        "reservations": [
+            {
+                "worker_id": row["worker_id"],
+                "order_id": row["order_id"],
+                "role": row["role"],
+                "start": from_minute(row["start_min"]),
+                "end": from_minute(row["end_min"]),
+                "start_min": row["start_min"],
+                "end_min": row["end_min"],
+            }
+            for row in reservations
+        ],
+        "created_at": plan["created_at"],
+        "confirmed_at": plan["confirmed_at"],
+        "published_at": plan["published_at"],
+        "finalized_at": plan["finalized_at"],
+    }
+
+
+def _active_rescue_plan_or_409(conn, plan_id: int) -> sqlite3.Row:
+    plan = conn.execute(
+        "SELECT * FROM rescue_plans WHERE id = ?", (plan_id,)
+    ).fetchone()
+    if plan is None:
+        raise NotFound(f"救单方案 {plan_id} 不存在", details={"plan_id": plan_id})
+    if plan["status"] not in rescue.ACTIVE_STATUSES:
+        raise ConflictError(
+            f"救单方案当前状态为 {plan['status']}，不能执行该操作",
+            details={
+                "code": "rescue_plan_not_active",
+                "plan_id": plan_id,
+                "status": plan["status"],
+            },
+        )
+    return plan
+
+
+@app.post("/rescue-plans", status_code=201)
+def create_rescue_plan(payload: RescuePlanIn):
+    conn = get_conn()
+    try:
+        with immediate(conn):
+            absences = [
+                rescue.Absence(
+                    item.worker_id, to_minute(item.start), to_minute(item.end)
+                )
+                for item in payload.absences
+            ]
+            order_entries = [
+                {
+                    "order_id": item.order_id,
+                    "candidates": {
+                        "primary": list(item.candidates.primary),
+                        "review": list(item.candidates.review),
+                    },
+                }
+                for item in payload.orders
+            ]
+            state = rescue.load_batch_state(conn, order_entries, absences)
+            solution = rescue.solve(state)
+
+            snapshot = {
+                "note": payload.note,
+                "request": {
+                    "absences": [
+                        {
+                            "worker_id": item.worker_id,
+                            "start": item.start,
+                            "end": item.end,
+                        }
+                        for item in payload.absences
+                    ],
+                    "orders": order_entries,
+                },
+                "solution": solution,
+            }
+            cursor = conn.execute(
+                """
+                INSERT INTO rescue_plans (status, plan_snapshot, created_at)
+                VALUES ('open', ?, ?)
+                """,
+                (
+                    json.dumps(snapshot, sort_keys=True, ensure_ascii=False),
+                    _now(),
+                ),
+            )
+            plan_id = int(cursor.lastrowid)
+
+            conn.executemany(
+                """
+                INSERT INTO rescue_plan_absences
+                    (plan_id, worker_id, start_min, end_min)
+                VALUES (?, ?, ?, ?)
+                """,
+                [
+                    (plan_id, item.worker_id, item.start, item.end)
+                    for item in absences
+                ],
+            )
+
+            rescued_ids = set(solution["rescued_order_ids"])
+            for order in state.orders:
+                conn.execute(
+                    """
+                    INSERT INTO rescue_plan_orders
+                        (plan_id, order_id, affected, rescued,
+                         primary_assignment_id, review_assignment_id)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        plan_id,
+                        order.order_id,
+                        1 if order.affected else 0,
+                        1 if order.order_id in rescued_ids else 0,
+                        order.slots["primary"].assignment_id,
+                        order.slots["review"].assignment_id,
+                    ),
+                )
+
+            for change in solution["swaps"]:
+                conn.execute(
+                    """
+                    INSERT INTO rescue_plan_swaps
+                        (plan_id, order_id, role, assignment_id,
+                         baseline_version_id, original_worker_id, new_worker_id,
+                         start_min, end_min, swapped)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        plan_id,
+                        change["order_id"],
+                        change["role"],
+                        change["assignment_id"],
+                        change["baseline_version_id"],
+                        change["original_worker_id"],
+                        change["new_worker_id"],
+                        change["start_min"],
+                        change["end_min"],
+                        1 if change["swapped"] else 0,
+                    ),
+                )
+
+            for worker_id in solution["takeover_worker_ids"]:
+                conn.execute(
+                    """
+                    INSERT INTO rescue_confirmations
+                        (plan_id, worker_id, status, created_at)
+                    VALUES (?, ?, 'pending', ?)
+                    """,
+                    (plan_id, worker_id, _now()),
+                )
+            # With no takeover workers there is nobody to confirm: the plan is
+            # immediately publishable (publishing changes nothing in that case).
+            if not solution["takeover_worker_ids"]:
+                conn.execute(
+                    """
+                    UPDATE rescue_plans
+                    SET status = 'confirmed', confirmed_at = ?
+                    WHERE id = ?
+                    """,
+                    (_now(), plan_id),
+                )
+        return _rescue_plan_payload(conn, plan_id)
+    finally:
+        conn.close()
+
+
+@app.post("/rescue-plans/{plan_id}/decisions")
+def rescue_plan_decision(plan_id: int, payload: RescueDecisionIn):
+    """A takeover worker confirms every new arrangement, or rejects them all."""
+    conn = get_conn()
+    try:
+        with immediate(conn):
+            plan = _active_rescue_plan_or_409(conn, plan_id)
+            calc.get_worker(conn, payload.worker_id)
+            confirmation = conn.execute(
+                "SELECT * FROM rescue_confirmations WHERE plan_id = ? AND worker_id = ?",
+                (plan_id, payload.worker_id),
+            ).fetchone()
+            if confirmation is None:
+                raise NotFound(
+                    f"工人 {payload.worker_id} 在方案 {plan_id} 中没有需要确认的新岗位",
+                    details={
+                        "code": "worker_not_in_plan",
+                        "plan_id": plan_id,
+                        "worker_id": payload.worker_id,
+                    },
+                )
+
+            # Idempotent retries never create a second reservation or flip state.
+            if confirmation["status"] == payload.decision:
+                idempotent = True
+            else:
+                idempotent = False
+                if confirmation["status"] != "pending":
+                    raise ConflictError(
+                        "该工人已经对本方案作出决定，不能更改",
+                        details={
+                            "code": "rescue_decision_locked",
+                            "plan_id": plan_id,
+                            "worker_id": payload.worker_id,
+                            "existing_status": confirmation["status"],
+                        },
+                    )
+
+                if payload.decision == "rejected":
+                    conn.execute(
+                        "DELETE FROM rescue_reservations WHERE plan_id = ?",
+                        (plan_id,),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE rescue_confirmations
+                        SET status = 'rejected', reason = ?, decided_at = ?
+                        WHERE id = ?
+                        """,
+                        (payload.reason, _now(), confirmation["id"]),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE rescue_plans
+                        SET status = 'rejected', finalized_at = ?
+                        WHERE id = ?
+                        """,
+                        (_now(), plan_id),
+                    )
+                else:
+                    my_swaps = conn.execute(
+                        """
+                        SELECT * FROM rescue_plan_swaps
+                        WHERE plan_id = ? AND new_worker_id = ? AND swapped = 1
+                        ORDER BY id
+                        """,
+                        (plan_id, payload.worker_id),
+                    ).fetchall()
+                    # Re-check every held block at decision time: another plan
+                    # may have reserved overlapping minutes since planning.
+                    conflicts = []
+                    for swap in my_swaps:
+                        held = rescue.reservation_overlaps(
+                            conn,
+                            payload.worker_id,
+                            swap["start_min"],
+                            swap["end_min"],
+                            exclude_plan_id=plan_id,
+                        )
+                        for row in held:
+                            conflicts.append(
+                                {
+                                    "plan_id": row["plan_id"],
+                                    "order_id": row["order_id"],
+                                    "role": row["role"],
+                                }
+                            )
+                        outside = conn.execute(
+                            """
+                            SELECT av.*, a.order_id AS other_order_id
+                            FROM assignment_versions av
+                            JOIN assignments a ON a.id = av.assignment_id
+                            WHERE av.worker_id = ?
+                              AND av.superseded_by IS NULL
+                              AND av.start_min < ?
+                              AND av.end_min > ?
+                              AND a.order_id NOT IN
+                                  (SELECT order_id FROM rescue_plan_orders WHERE plan_id = ?)
+                            """,
+                            (
+                                payload.worker_id,
+                                swap["end_min"],
+                                swap["start_min"],
+                                plan_id,
+                            ),
+                        ).fetchall()
+                        for row in outside:
+                            conflicts.append(
+                                {
+                                    "code": "current_assignment",
+                                    "order_id": row["other_order_id"],
+                                    "assignment_id": row["assignment_id"],
+                                }
+                            )
+                    if conflicts:
+                        raise ConflictError(
+                            "该工人的新安排与现行派工或其他救单预留重叠，确认被拒绝",
+                            details={
+                                "code": "rescue_reservation_overlap",
+                                "plan_id": plan_id,
+                                "worker_id": payload.worker_id,
+                                "conflicts": conflicts,
+                            },
+                        )
+
+                    for swap in my_swaps:
+                        conn.execute(
+                            """
+                            INSERT INTO rescue_reservations
+                                (plan_id, worker_id, order_id, role,
+                                 start_min, end_min)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                plan_id,
+                                payload.worker_id,
+                                swap["order_id"],
+                                swap["role"],
+                                swap["start_min"],
+                                swap["end_min"],
+                            ),
+                        )
+                    conn.execute(
+                        """
+                        UPDATE rescue_confirmations
+                        SET status = 'confirmed', reason = ?, decided_at = ?
+                        WHERE id = ?
+                        """,
+                        (payload.reason, _now(), confirmation["id"]),
+                    )
+                    pending = conn.execute(
+                        """
+                        SELECT COUNT(*) AS n FROM rescue_confirmations
+                        WHERE plan_id = ? AND status = 'pending'
+                        """,
+                        (plan_id,),
+                    ).fetchone()["n"]
+                    if pending == 0:
+                        conn.execute(
+                            """
+                            UPDATE rescue_plans
+                            SET status = 'confirmed', confirmed_at = ?
+                            WHERE id = ?
+                            """,
+                            (_now(), plan_id),
+                        )
+            body = _rescue_plan_payload(conn, plan_id)
+            body["idempotent"] = idempotent
+            return JSONResponse(status_code=200 if idempotent else 201, content=body)
+    finally:
+        conn.close()
+
+
+@app.post("/rescue-plans/{plan_id}/withdraw")
+def withdraw_rescue_plan(plan_id: int):
+    conn = get_conn()
+    try:
+        with immediate(conn):
+            _active_rescue_plan_or_409(conn, plan_id)
+            conn.execute(
+                "DELETE FROM rescue_reservations WHERE plan_id = ?", (plan_id,)
+            )
+            conn.execute(
+                """
+                UPDATE rescue_plans
+                SET status = 'withdrawn', finalized_at = ?
+                WHERE id = ?
+                """,
+                (_now(), plan_id),
+            )
+        return _rescue_plan_payload(conn, plan_id)
+    finally:
+        conn.close()
+
+
+@app.post("/rescue-plans/{plan_id}/publish")
+def publish_rescue_plan(plan_id: int):
+    """Apply the whole batch atomically; partial application is impossible.
+
+    Two writer transactions are used.  The first re-validates the plan and, if
+    it can no longer execute, *commits* its retirement so the invalid status
+    and the released reservations survive.  Only a plan that passes every
+    guard reaches the second transaction, which applies the whole batch (or
+    rolls back entirely on failure) -- a partial publish can never exist.
+    """
+    conn = get_conn()
+    try:
+        # First writer transaction: re-validate.  If the plan can no longer
+        # execute, its retirement and reservation release are *committed*
+        # before the error is raised, so no invalid plan or stale hold remains.
+        guard_error: ConflictError | None = None
+        with immediate(conn):
+            _active_rescue_plan_or_409(conn, plan_id)
+            pending = conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM rescue_confirmations
+                WHERE plan_id = ? AND status <> 'confirmed'
+                """,
+                (plan_id,),
+            ).fetchone()["n"]
+            if pending:
+                raise ConflictError(
+                    "尚有接手工人未确认，不能发布整批救单",
+                    details={
+                        "code": "rescue_plan_not_fully_confirmed",
+                        "plan_id": plan_id,
+                        "pending_worker_ids": [
+                            row["worker_id"]
+                            for row in conn.execute(
+                                """
+                                SELECT worker_id FROM rescue_confirmations
+                                WHERE plan_id = ? AND status = 'pending'
+                                ORDER BY worker_id
+                                """,
+                                (plan_id,),
+                            ).fetchall()
+                        ],
+                    },
+                )
+
+            violations = rescue.plan_violations(conn, plan_id)
+            if violations:
+                conn.execute(
+                    "DELETE FROM rescue_reservations WHERE plan_id = ?", (plan_id,)
+                )
+                conn.execute(
+                    """
+                    UPDATE rescue_plans
+                    SET status = 'invalid',
+                        invalidated_reason = 'publish_guard_failed',
+                        finalized_at = ?
+                    WHERE id = ?
+                    """,
+                    (_now(), plan_id),
+                )
+                guard_error = ConflictError(
+                    "方案当前已不能完整执行，整批不生效并释放全部预留",
+                    details={
+                        "code": "rescue_plan_not_executable",
+                        "plan_id": plan_id,
+                        "violations": violations,
+                    },
+                )
+        if guard_error is not None:
+            # The retirement has been committed; now report the failure.
+            raise guard_error
+
+        # Second transaction: the plan passed every guard.  Apply the whole
+        # batch under one write lock; any failure rolls back all version
+        # writes together, and the plan stays publishable for a retry.
+        late_error: ConflictError | None = None
+        with immediate(conn):
+            # Re-check status under the write lock in case another request
+            # withdrew or invalidated the plan between the two transactions.
+            _active_rescue_plan_or_409(conn, plan_id)
+            late_violations = rescue.plan_violations(conn, plan_id)
+            if late_violations:
+                # Retire inside this transaction; the error is raised after
+                # the commit so the retirement and reservation release survive.
+                conn.execute(
+                    "DELETE FROM rescue_reservations WHERE plan_id = ?", (plan_id,)
+                )
+                conn.execute(
+                    """
+                    UPDATE rescue_plans
+                    SET status = 'invalid',
+                        invalidated_reason = 'publish_guard_failed',
+                        finalized_at = ?
+                    WHERE id = ?
+                    """,
+                    (_now(), plan_id),
+                )
+                late_error = ConflictError(
+                    "方案当前已不能完整执行，整批不生效并释放全部预留",
+                    details={
+                        "code": "rescue_plan_not_executable",
+                        "plan_id": plan_id,
+                        "violations": late_violations,
+                    },
+                )
+            else:
+                new_versions = []
+                swap_rows = conn.execute(
+                    "SELECT * FROM rescue_plan_swaps WHERE plan_id = ? ORDER BY id",
+                    (plan_id,),
+                ).fetchall()
+                for swap in swap_rows:
+                    if not swap["swapped"]:
+                        continue
+                    new_version_id = _insert_assignment_version(
+                        conn,
+                        swap["assignment_id"],
+                        swap["role"],
+                        swap["new_worker_id"],
+                        swap["start_min"],
+                        swap["end_min"],
+                        reason=f"缺勤救单方案 {plan_id} 整批发布",
+                    )
+                    _supersede_assignment(
+                        conn, swap["baseline_version_id"], new_version_id
+                    )
+                    new_versions.append(
+                        {
+                            "order_id": swap["order_id"],
+                            "role": swap["role"],
+                            "assignment_id": swap["assignment_id"],
+                            "old_version_id": swap["baseline_version_id"],
+                            "new_version_id": new_version_id,
+                            "new_worker_id": swap["new_worker_id"],
+                        }
+                    )
+                bump_evidence_version(conn)
+                conn.execute(
+                    "DELETE FROM rescue_reservations WHERE plan_id = ?", (plan_id,)
+                )
+                conn.execute(
+                    """
+                    UPDATE rescue_plans
+                    SET status = 'published', published_at = ?, finalized_at = ?
+                    WHERE id = ?
+                    """,
+                    (_now(), _now(), plan_id),
+                )
+        if late_error is not None:
+            raise late_error
+        body = _rescue_plan_payload(conn, plan_id)
+        body["applied_assignment_versions"] = new_versions
+        return body
+    finally:
+        conn.close()
+
+
+@app.get("/rescue-plans")
+def list_rescue_plans(status: Optional[str] = None):
+    conn = get_conn()
+    try:
+        sql = "SELECT id FROM rescue_plans"
+        params: list = []
+        if status is not None:
+            if status not in (
+                "open",
+                "confirmed",
+                "published",
+                "withdrawn",
+                "rejected",
+                "invalid",
+            ):
+                raise ValidationError(
+                    "未知的救单方案状态", details={"status": status}
+                )
+            sql += " WHERE status = ?"
+            params.append(status)
+        sql += " ORDER BY id"
+        rows = conn.execute(sql, params).fetchall()
+        return {"plans": [_rescue_plan_payload(conn, row["id"]) for row in rows]}
+    finally:
+        conn.close()
+
+
+@app.get("/rescue-plans/{plan_id}")
+def get_rescue_plan(plan_id: int):
+    conn = get_conn()
+    try:
+        with read_snapshot(conn):
+            return _rescue_plan_payload(conn, plan_id)
     finally:
         conn.close()

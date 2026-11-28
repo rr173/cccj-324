@@ -69,7 +69,13 @@ python3 -m pytest tests -q
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | POST/GET | `/workers` | 工人 |
+| POST/GET | `/workers/{wid}/conflicts` | 跨订单重复计酬冲突（救单预留也参与） |
 | POST/GET | `/orders`、`/orders/{id}` | 订单（含冻结单价） |
+| POST | `/rescue-plans` | 缺勤救单：整批求解可救回订单与具体换岗 |
+| POST | `/rescue-plans/{id}/decisions` | 接手工人确认/拒绝本方案的全部新安排 |
+| POST | `/rescue-plans/{id}/withdraw` | 调度撤回方案并释放全部预留 |
+| POST | `/rescue-plans/{id}/publish` | 整批发布（原子生效，不能只改一部分） |
+| GET | `/rescue-plans`、`/rescue-plans/{id}` | 方案查询（状态、换岗、未救回、预留、确认） |
 | GET | `/orders/{id}/timeline` | 分段状态：effective / pending_explanation / conflict_same_worker，及未计酬段 |
 | GET | `/orders/{id}/conflicts` | 订单内冲突与待解释段 |
 | POST | `/orders/{id}/dispatch` | 一次登记双岗派工（校验不同人、同岗不重叠、跨单重叠警告） |
@@ -96,12 +102,25 @@ python3 -m pytest tests -q
 {"error": {"code": "...", "message": "...", "details": {...}}}
 ```
 
-常见 `details.code`：`worker_time_overlap`、`same_worker_both_roles`、`role_schedule_overlap`、`period_overlap`、`period_already_settled`、`no_outstanding_difference`、`no_payable_minutes`、`incomplete_coverage`。
+常见 `details.code`：`worker_time_overlap`、`same_worker_both_roles`、`role_schedule_overlap`、`period_overlap`、`period_already_settled`、`no_outstanding_difference`、`no_payable_minutes`、`incomplete_coverage`、`rescue_order_ineligible`、`rescue_reservation_held`、`rescue_reservation_overlap`、`rescue_plan_not_active`、`rescue_plan_not_fully_confirmed`、`rescue_plan_not_executable`、`rescue_decision_locked`、`worker_not_in_plan`。
+
+## 缺勤救单（rescue plan）
+
+调度针对一批（最多 12 个）尚未到预约起点、无报到记录、每岗恰有一条与预约区间一致的双岗派工、且两岗为不同工人的订单，提交缺勤工人与请假时段、以及每个订单各岗的候选工人。系统按半开区间比较时间，并满足：
+
+* **整批目标按字典序优化**：先最大化救回（受影响且两岗全程有人）的订单数，再最小化换岗岗位数；同等方案任选其一。
+* 每个岗位只能保留原工人，或由该岗候选中的一人全程接手；一个受影响订单只有两岗都安排妥当才算救回，否则原派工一项不变。未受影响订单照常保住，仅在借出工人时补位。
+* 新接手时段不得与该工人在本批最终班表、批外现行派工或其他未发布救单方案的预留重叠（半开区间首尾相接不算重叠）；缺勤工人不能在请假时段内接手任何新岗位；只有本方案实际换走的原派工才会让出时段。
+* 可沿多张订单借人，但每个被借空的岗位都必须补到人。
+
+方案创建后处于 `open`，返回每个订单的具体换岗（原工人→新工人）、救回/未救回订单与待确认工人。每位接手工人对其在本方案的**全部**新安排一次性确认；确认成功即写入该工人的时段预留，普通派工/派工更正与其他救单确认都不能再占用这些分钟，而原派工在发布前仍可用于日常业务。任一接手人拒绝、调度撤回或方案失效，都会释放全部预留且不留残余；确认接口幂等，重试不会重复占用。所有接手人确认后方案变为 `confirmed`，调度可一次发布整批：发布在一个事务内追加派工新版本（旧版本只追加、不改写），全部成功或全部不生效，并再次校验预约起点、报到、原派工是否被更正、预留/派工重叠与双岗不同人；任一前提不满足则整批不生效、方案置为 `invalid` 并释放预留。发布后新派工才可用于报到和计酬，历史派工、报到与已记账金额均不被改写。报到和证据更正本身不等救单确认，会直接令相关在途方案失效。
+
+方案状态：`open`（待确认）、`confirmed`（全部确认，待发布）、`published`（已发布）、`withdrawn`（调度撤回）、`rejected`（工人拒绝）、`invalid`（前提被破坏/发布守卫失败）。
 
 ## 数据模型
-
 * 只追加：`assignment_versions`、`attendance_versions`（`superseded_by` 指向新版本）。
 * 全局证据计数：`evidence_state.version`，每次更正 +1，与更正同事务。
 * 结算/差额：`settlements`、`settlement_lines`、`settlement_sources`；`adjustments`、`adjustment_lines`、`adjustment_sources`。金额与证据快照写入后只读。
+* 救单：`rescue_plans`（方案与状态、请求/解的快照）、`rescue_plan_absences`、`rescue_plan_orders`、`rescue_plan_swaps`（含基线版本号）、`rescue_confirmations`（每位接手工人一条决定）、`rescue_reservations`（未发布方案持有的工人分钟，发布或终结即删除）。
 
 时间统一存为**整数分钟**（UTC epoch 分钟），区间一律半开 `[start, end)`，因此不会出现浮点误差或边界重复计费。
