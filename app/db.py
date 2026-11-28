@@ -1,0 +1,273 @@
+"""SQLite persistence, schema and transaction helpers.
+
+All timestamps are stored as integer minute indices (minutes since the Unix
+epoch, UTC).  All intervals are half-open: ``[start, end)``.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+
+SCHEMA = """
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS workers (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+-- Prices are written once, at order creation, and are immutable.  An order
+-- therefore always has "prices frozen before dispatch"; assignment creation
+-- requires the order row to exist.
+CREATE TABLE IF NOT EXISTS orders (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer                TEXT NOT NULL,
+    start_min               INTEGER NOT NULL,
+    end_min                 INTEGER NOT NULL,
+    primary_price_cents     INTEGER NOT NULL CHECK (primary_price_cents >= 0),
+    review_price_cents      INTEGER NOT NULL CHECK (review_price_cents >= 0),
+    prices_frozen_at        TEXT NOT NULL,
+    created_at              TEXT NOT NULL,
+    CHECK (end_min > start_min)
+);
+
+-- Global evidence counter.  Every assignment / attendance revision bumps it
+-- in the same IMMEDIATE transaction.  A settlement or adjustment stores the
+-- counter value together with a self-contained snapshot of the exact version
+-- rows it used.
+CREATE TABLE IF NOT EXISTS evidence_state (
+    id      INTEGER PRIMARY KEY CHECK (id = 1),
+    version INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO evidence_state (id, version) VALUES (1, 0);
+
+-- A dispatch slot (one role, one order).  Its history is stored as versions.
+CREATE TABLE IF NOT EXISTS assignments (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id    INTEGER NOT NULL REFERENCES orders(id),
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS assignment_versions (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    assignment_id   INTEGER NOT NULL REFERENCES assignments(id),
+    revision_no     INTEGER NOT NULL,
+    role            TEXT NOT NULL CHECK (role IN ('primary', 'review')),
+    worker_id       INTEGER NOT NULL REFERENCES workers(id),
+    start_min       INTEGER NOT NULL,
+    end_min         INTEGER NOT NULL,
+    superseded_by   INTEGER REFERENCES assignment_versions(id),
+    created_at      TEXT NOT NULL,
+    reason          TEXT,
+    CHECK (end_min > start_min),
+    UNIQUE (assignment_id, revision_no)
+);
+
+-- "Current" is the version row with superseded_by IS NULL.  Uniqueness is
+-- enforced inside the BEGIN IMMEDIATE correction transaction (a partial
+-- unique index cannot be used because the old row must be retired and the new
+-- row inserted while both briefly coexist).
+CREATE INDEX IF NOT EXISTS ix_assignment_versions_worker
+    ON assignment_versions (worker_id, start_min, end_min);
+CREATE INDEX IF NOT EXISTS ix_assignment_versions_assignment
+    ON assignment_versions (assignment_id, role);
+CREATE INDEX IF NOT EXISTS ix_assignment_versions_current
+    ON assignment_versions (assignment_id, superseded_by);
+
+CREATE TABLE IF NOT EXISTS attendance_versions (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    assignment_id   INTEGER NOT NULL REFERENCES assignments(id),
+    worker_id       INTEGER NOT NULL REFERENCES workers(id),
+    revision_no     INTEGER NOT NULL,
+    check_in_min    INTEGER NOT NULL,
+    check_out_min   INTEGER,
+    superseded_by   INTEGER REFERENCES attendance_versions(id),
+    created_at      TEXT NOT NULL,
+    reason          TEXT,
+    CHECK (check_out_min IS NULL OR check_out_min > check_in_min),
+    UNIQUE (assignment_id, worker_id, revision_no)
+);
+
+-- Current rows are discovered via superseded_by IS NULL inside the
+-- BEGIN IMMEDIATE transaction; no partial unique index (hold and replace
+-- legitimately coexist for an instant inside the same transaction).
+CREATE INDEX IF NOT EXISTS ix_attendance_versions_assignment
+    ON attendance_versions (assignment_id, worker_id);
+CREATE INDEX IF NOT EXISTS ix_attendance_versions_current
+    ON attendance_versions (assignment_id, superseded_by);
+
+CREATE TABLE IF NOT EXISTS pay_periods (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    label       TEXT NOT NULL,
+    start_date  TEXT NOT NULL,
+    end_date    TEXT NOT NULL,
+    start_min   INTEGER NOT NULL,
+    end_min     INTEGER NOT NULL,
+    created_at  TEXT NOT NULL,
+    CHECK (end_min > start_min)
+);
+
+CREATE TABLE IF NOT EXISTS settlements (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    worker_id           INTEGER NOT NULL REFERENCES workers(id),
+    period_id           INTEGER NOT NULL REFERENCES pay_periods(id),
+    status              TEXT NOT NULL DEFAULT 'settled',
+    total_minutes       INTEGER NOT NULL,
+    total_amount_cents  INTEGER NOT NULL,
+    evidence_version    INTEGER NOT NULL,
+    evidence_digest     TEXT NOT NULL,
+    evidence_snapshot   TEXT NOT NULL,
+    created_at          TEXT NOT NULL,
+    -- A worker's pay period may be settled at most once.  A resettlement
+    -- attempt is a 409 carrying the original settlement id.
+    UNIQUE (worker_id, period_id)
+);
+
+CREATE TABLE IF NOT EXISTS settlement_lines (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    settlement_id       INTEGER NOT NULL REFERENCES settlements(id),
+    order_id            INTEGER NOT NULL REFERENCES orders(id),
+    role                TEXT NOT NULL,
+    minutes             INTEGER NOT NULL,
+    price_cents         INTEGER NOT NULL,
+    amount_cents        INTEGER NOT NULL,
+    UNIQUE (settlement_id, order_id, role)
+);
+
+CREATE TABLE IF NOT EXISTS settlement_sources (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    settlement_id           INTEGER NOT NULL REFERENCES settlements(id),
+    order_id                INTEGER NOT NULL REFERENCES orders(id),
+    role                    TEXT NOT NULL,
+    assignment_id           INTEGER NOT NULL,
+    assignment_version_id   INTEGER NOT NULL REFERENCES assignment_versions(id),
+    attendance_version_id   INTEGER NOT NULL REFERENCES attendance_versions(id),
+    start_min               INTEGER NOT NULL,
+    end_min                 INTEGER NOT NULL,
+    minutes                 INTEGER NOT NULL,
+    price_cents             INTEGER NOT NULL,
+    amount_cents            INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_settlement_sources_settlement
+    ON settlement_sources (settlement_id);
+
+CREATE TABLE IF NOT EXISTS adjustments (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    settlement_id       INTEGER NOT NULL REFERENCES settlements(id),
+    worker_id           INTEGER NOT NULL REFERENCES workers(id),
+    period_id           INTEGER NOT NULL REFERENCES pay_periods(id),
+    delta_minutes       INTEGER NOT NULL,
+    delta_amount_cents  INTEGER NOT NULL,
+    reason              TEXT NOT NULL,
+    evidence_version    INTEGER NOT NULL,
+    evidence_digest     TEXT NOT NULL,
+    evidence_snapshot   TEXT NOT NULL,
+    created_at          TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_adjustments_settlement
+    ON adjustments (settlement_id);
+
+CREATE TABLE IF NOT EXISTS adjustment_lines (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    adjustment_id           INTEGER NOT NULL REFERENCES adjustments(id),
+    order_id                INTEGER NOT NULL REFERENCES orders(id),
+    role                    TEXT NOT NULL,
+    new_minutes             INTEGER NOT NULL,
+    new_amount_cents        INTEGER NOT NULL,
+    prior_minutes           INTEGER NOT NULL,
+    prior_amount_cents      INTEGER NOT NULL,
+    delta_minutes           INTEGER NOT NULL,
+    delta_amount_cents      INTEGER NOT NULL,
+    UNIQUE (adjustment_id, order_id, role)
+);
+
+CREATE TABLE IF NOT EXISTS adjustment_sources (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    adjustment_id           INTEGER NOT NULL REFERENCES adjustments(id),
+    order_id                INTEGER NOT NULL REFERENCES orders(id),
+    role                    TEXT NOT NULL,
+    assignment_id           INTEGER NOT NULL,
+    assignment_version_id   INTEGER NOT NULL REFERENCES assignment_versions(id),
+    attendance_version_id   INTEGER NOT NULL REFERENCES attendance_versions(id),
+    start_min               INTEGER NOT NULL,
+    end_min                 INTEGER NOT NULL,
+    minutes                 INTEGER NOT NULL,
+    price_cents             INTEGER NOT NULL,
+    amount_cents            INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_adjustment_sources_adjustment
+    ON adjustment_sources (adjustment_id);
+"""
+
+
+def connect(db_path: str | Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(
+        str(db_path),
+        timeout=30.0,
+        isolation_level=None,  # transactions are explicit
+        check_same_thread=False,
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 30000")
+    return conn
+
+
+def init_db(db_path: str | Path) -> None:
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = connect(path)
+    try:
+        conn.executescript(SCHEMA)
+    finally:
+        conn.close()
+
+
+@contextmanager
+def immediate(conn: sqlite3.Connection):
+    """Serialise a read-modify-write unit against every other writer.
+
+    BEGIN IMMEDIATE takes the write lock up front, so evidence corrections and
+    settlements/adjustments can never interleave.  A settlement therefore sees
+    one complete evidence state, and the snapshot it stores is exactly that
+    state.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+
+
+@contextmanager
+def read_snapshot(conn: sqlite3.Connection):
+    """Consistent multi-statement read (WAL snapshot)."""
+    conn.execute("BEGIN")
+    try:
+        yield conn
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+
+
+def evidence_version(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT version FROM evidence_state WHERE id = 1").fetchone()
+    return int(row["version"])
+
+
+def bump_evidence_version(conn: sqlite3.Connection) -> int:
+    conn.execute("UPDATE evidence_state SET version = version + 1 WHERE id = 1")
+    return evidence_version(conn)
